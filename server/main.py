@@ -4,6 +4,9 @@ from typing import List, Optional
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
+# Runtime-only storage — resets on server restart, not persisted to disk
+restocking_orders: list = []
+
 app = FastAPI(title="Factory Inventory Management System")
 
 # Quarter mapping for date filtering
@@ -303,6 +306,155 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+class RestockingRecommendation(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity_on_hand: int
+    reorder_point: int
+    unit_cost: float
+    recommended_quantity: int
+    estimated_cost: float
+    trend: str
+    forecasted_demand: int
+    score: float
+    selected: bool  # true when this item fits within the requested budget (greedy fill)
+
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    category: str
+    quantity: int
+    unit_cost: float
+    subtotal: float
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[RestockingOrderItem]
+    total_value: float
+    status: str
+    order_date: str
+    expected_delivery: str
+    lead_time_days: int
+    item_count: int
+
+class CreateRestockingOrderRequest(BaseModel):
+    items: List[dict]
+    budget: float
+
+@app.get("/api/restocking/recommendations", response_model=List[RestockingRecommendation])
+def get_restocking_recommendations(budget: float = 50000):
+    """Score all inventory items by a combined demand + stock-shortage signal and
+    greedily select items that fit within the requested budget."""
+    forecast_by_sku = {f["item_sku"]: f for f in demand_forecasts}
+
+    raw = []
+    for item in inventory_items:
+        forecast = forecast_by_sku.get(item["sku"])
+        trend = forecast["trend"] if forecast else "stable"
+        forecasted_demand = forecast["forecasted_demand"] if forecast else item["reorder_point"]
+
+        reorder_pt = item["reorder_point"]
+        qty = item["quantity_on_hand"]
+
+        # Shortage score: proportion below reorder point, clamped to [0, 1]
+        shortage_score = max(0.0, (reorder_pt - qty) / reorder_pt) if reorder_pt > 0 else 0.0
+
+        raw.append({
+            "sku": item["sku"],
+            "name": item["name"],
+            "category": item["category"],
+            "warehouse": item["warehouse"],
+            "quantity_on_hand": qty,
+            "reorder_point": reorder_pt,
+            "unit_cost": item["unit_cost"],
+            "trend": trend,
+            "forecasted_demand": forecasted_demand,
+            "shortage_score": shortage_score,
+        })
+
+    max_forecast = max((r["forecasted_demand"] for r in raw), default=1)
+    trend_mult = {"increasing": 1.5, "stable": 1.0, "decreasing": 0.7}
+
+    scored = []
+    for r in raw:
+        mult = trend_mult.get(r["trend"], 1.0)
+        demand_score = min(1.0, (r["forecasted_demand"] / max_forecast) * mult)
+        combined = round(0.5 * r["shortage_score"] + 0.5 * demand_score, 4)
+
+        # Recommended qty: enough to reach 2× reorder point (or forecasted demand), min 10
+        target = max(r["reorder_point"] * 2, r["forecasted_demand"])
+        rec_qty = max(10, target - r["quantity_on_hand"])
+        estimated = round(rec_qty * r["unit_cost"], 2)
+
+        scored.append({
+            "sku": r["sku"],
+            "name": r["name"],
+            "category": r["category"],
+            "warehouse": r["warehouse"],
+            "quantity_on_hand": r["quantity_on_hand"],
+            "reorder_point": r["reorder_point"],
+            "unit_cost": r["unit_cost"],
+            "recommended_quantity": rec_qty,
+            "estimated_cost": estimated,
+            "trend": r["trend"],
+            "forecasted_demand": r["forecasted_demand"],
+            "score": combined,
+            "selected": False,
+        })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+
+    # Greedy fill: mark items as selected as long as they fit in the remaining budget
+    remaining = budget
+    for item in scored:
+        if item["estimated_cost"] <= remaining:
+            item["selected"] = True
+            remaining -= item["estimated_cost"]
+
+    return scored
+
+@app.post("/api/restocking/orders", response_model=RestockingOrder)
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    from datetime import date, timedelta
+
+    today = date.today()
+    order_num = f"RST-{len(restocking_orders) + 1:03d}"
+
+    items = []
+    total = 0.0
+    for d in request.items:
+        subtotal = round(d["quantity"] * d["unit_cost"], 2)
+        total += subtotal
+        items.append({
+            "sku": d["sku"],
+            "name": d["name"],
+            "category": d.get("category", ""),
+            "quantity": d["quantity"],
+            "unit_cost": d["unit_cost"],
+            "subtotal": subtotal,
+        })
+
+    order = {
+        "id": order_num,
+        "order_number": order_num,
+        "items": items,
+        "total_value": round(total, 2),
+        "status": "Processing",
+        "order_date": today.isoformat(),
+        "expected_delivery": (today + timedelta(days=7)).isoformat(),
+        "lead_time_days": 7,
+        "item_count": len(items),
+    }
+    restocking_orders.insert(0, order)
+    return order
+
+@app.get("/api/restocking/orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    return restocking_orders
 
 if __name__ == "__main__":
     import uvicorn

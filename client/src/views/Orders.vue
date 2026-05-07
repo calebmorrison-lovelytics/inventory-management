@@ -8,6 +8,33 @@
     <div v-if="loading" class="loading">{{ t('common.loading') }}</div>
     <div v-else-if="error" class="error">{{ error }}</div>
     <div v-else>
+      <!-- Submitted Restocking Orders -->
+      <div v-if="restockingOrders.length > 0" class="submitted-orders-section">
+        <h3 class="section-title">Submitted Orders</h3>
+        <div class="submitted-orders-list">
+          <div
+            v-for="order in restockingOrders"
+            :key="order.id"
+            class="restocking-order-card"
+          >
+            <div class="ro-header">
+              <span class="ro-number">{{ order.order_number }}</span>
+              <span class="badge warning">{{ order.status }}</span>
+            </div>
+            <div class="ro-meta">
+              <span class="ro-items">Restock &times; {{ order.item_count }} items</span>
+              <span class="ro-value">{{ formatCurrency(order.total_value) }}</span>
+            </div>
+            <div class="ro-dates">
+              <span>Ordered: {{ formatDate(order.order_date) }}</span>
+              <span class="ro-date-sep">&middot;</span>
+              <span>Delivery: {{ formatDate(order.expected_delivery) }} ({{ order.lead_time_days }} days)</span>
+            </div>
+          </div>
+        </div>
+        <hr class="section-divider" />
+      </div>
+
       <div class="stats-grid">
         <div class="stat-card success">
           <div class="stat-label">{{ t('status.delivered') }}</div>
@@ -87,7 +114,7 @@ import { useI18n } from '../composables/useI18n'
 export default {
   name: 'Orders',
   setup() {
-    const { t, currentCurrency, translateProductName, translateCustomerName } = useI18n()
+    const { t, currentCurrency, translateProductName, translateCustomerName, currentLocale } = useI18n()
 
     const currencySymbol = computed(() => {
       return currentCurrency.value === 'JPY' ? '¥' : '$'
@@ -95,6 +122,7 @@ export default {
     const loading = ref(true)
     const error = ref(null)
     const orders = ref([])
+    const restockingOrders = ref([])
 
     // Use shared filters
     const {
@@ -104,6 +132,17 @@ export default {
       selectedStatus,
       getCurrentFilters
     } = useFilters()
+
+    const loadRestockingOrders = async () => {
+      try {
+        restockingOrders.value = await api.getRestockingOrders()
+      } catch (err) {
+        console.error('Failed to load restocking orders:', err)
+      }
+    }
+
+    const formatCurrency = (value) =>
+      value.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 })
 
     const loadOrders = async () => {
       try {
@@ -144,7 +183,6 @@ export default {
     }
 
     const formatDate = (dateString) => {
-      const { currentLocale } = useI18n()
       const locale = currentLocale.value === 'ja' ? 'ja-JP' : 'en-US'
       return new Date(dateString).toLocaleDateString(locale, {
         year: 'numeric',
@@ -153,16 +191,21 @@ export default {
       })
     }
 
-    onMounted(loadOrders)
+    onMounted(() => {
+      loadOrders()
+      loadRestockingOrders()
+    })
 
     return {
       t,
       loading,
       error,
       orders,
+      restockingOrders,
       getOrdersByStatus,
       getOrderStatusClass,
       formatDate,
+      formatCurrency,
       currencySymbol,
       translateProductName,
       translateCustomerName
@@ -275,5 +318,85 @@ export default {
 .item-meta {
   font-size: 0.813rem;
   color: #64748b;
+}
+
+/* Submitted restocking orders */
+.submitted-orders-section {
+  margin-bottom: 1.25rem;
+}
+
+.section-title {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 0.875rem;
+  letter-spacing: -0.015em;
+}
+
+.submitted-orders-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.restocking-order-card {
+  background: white;
+  border: 1px solid #e2e8f0;
+  border-left: 3px solid #2563eb;
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.ro-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ro-number {
+  font-size: 0.938rem;
+  font-weight: 700;
+  color: #0f172a;
+  font-family: monospace;
+  letter-spacing: 0.025em;
+}
+
+.ro-meta {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.ro-items {
+  font-size: 0.875rem;
+  color: #64748b;
+}
+
+.ro-value {
+  font-size: 0.938rem;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.ro-dates {
+  font-size: 0.813rem;
+  color: #94a3b8;
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.ro-date-sep {
+  color: #cbd5e1;
+}
+
+.section-divider {
+  border: none;
+  border-top: 1px solid #e2e8f0;
+  margin: 0 0 1.25rem;
 }
 </style>
